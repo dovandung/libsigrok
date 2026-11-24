@@ -135,6 +135,9 @@ struct slogic_dev {
 	slogic_capture *live;
 };
 
+/* vsnprintf here is the C runtime's own: on MinGW without
+ * __USE_MINGW_ANSI_STDIO (libsigrok's default) that is msvcrt.dll, which
+ * does not know %zu. Print sizes as %llu with an (unsigned long long) cast. */
 static void dlog(const slogic_dev *d, int level, const char *fmt, ...)
 {
 	char buf[512];
@@ -638,8 +641,8 @@ static void LIBUSB_CALL xfer_cb(struct libusb_transfer *x)
 		default:
 			break;
 		}
-		dlog(d, SLOGIC_LOG_SPEW, "slogic-xfer t_ms=%.3f len=%zu cum=%llu st=%d",
-		     (double)(now - c->t_run) / 1000.0, len,
+		dlog(d, SLOGIC_LOG_SPEW, "slogic-xfer t_ms=%.3f len=%llu cum=%llu st=%d",
+		     (double)(now - c->t_run) / 1000.0, (unsigned long long)len,
 		     (unsigned long long)c->raw_bytes, (int)x->status);
 		/* Live rate at debug level, at most every 200 ms: the same fit the
 		 * final slogic-report line uses, so the figures agree. */
