@@ -78,6 +78,17 @@
 #define CMD_GET_VERSION		0xac
 #define CMD_RETURN_PARA		0x10
 
+/*
+ * TraceLA firmware (0x40 and up): 0xc2 returns {0xd2, 6, status, dropped
+ * u32 LE, flags}; flags bit 1 = the device's buffers overran (samples were
+ * lost) since the last 0xc2 (the query clears it). The original firmware
+ * does not answer.
+ */
+#define CMD_TRACE_STATUS	0xc2
+#define CH32_FW_TRACE_STATUS	0x40
+#define CH32_FLAG_OVERRUN	0x02
+#define CH32_STATUS_POLL_US	(100 * 1000)	/* overrun check every 100 ms */
+
 #define CH32_NUM_LOGIC_CHANNELS	16
 #define CH32_NUM_ANALOG_CHANNELS 2
 
@@ -139,6 +150,9 @@ struct dev_context {
 	gboolean hw_running;	/* START sent, STOP not yet */
 	gboolean stop_req;	/* stop the device from receive_data() */
 	gboolean finished;	/* all transfers back: end in receive_data() */
+	gboolean status_poll;	/* ask the firmware for its overrun flag */
+	gboolean overrun;	/* the device reported lost samples */
+	gint64 last_status_us;	/* last overrun check */
 
 	/* sample stream */
 	int state;

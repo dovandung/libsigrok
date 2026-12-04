@@ -831,6 +831,67 @@ static void free_acq_buffers(struct dev_context *devc)
 	devc->fbuf_size = 0;
 }
 
+/*
+ * Read and clear the firmware's overrun flag: TRUE when the device has
+ * overwritten samples that the PC had not read yet. A synchronous command,
+ * so not from a transfer callback. The data transfers keep running while
+ * it waits for the reply (libusb handles their events inside the call).
+ */
+static gboolean read_overrun(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc = sdi->priv;
+	uint8_t rsp[8];
+
+	if (!devc->status_poll)
+		return FALSE;
+	memset(rsp, 0, sizeof(rsp));
+	if (ch32_cmd(sdi, CMD_TRACE_STATUS, NULL, 0, rsp, sizeof(rsp)) != SR_OK ||
+	    rsp[1] < 6) {
+		/* no usable answer: do not ask again in this acquisition */
+		sr_warn("No overrun status from the device, check disabled.");
+		devc->status_poll = FALSE;
+		return FALSE;
+	}
+	return (rsp[7] & CH32_FLAG_OVERRUN) != 0;
+}
+
+/*
+ * Lost samples: when the PC does not read fast enough the device overwrites
+ * buffers it has not sent yet. The data then looks continuous but whole
+ * device buffers are missing, so ask the firmware every 100 ms and stop the
+ * acquisition with an error if it happened. Only while samples still
+ * count: once the sample limit is reached the PC stops reading and an
+ * overrun is expected.
+ */
+static void check_overrun(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc = sdi->priv;
+	gint64 now;
+
+	if (!devc->status_poll || devc->overrun || !devc->hw_running ||
+	    devc->stop_req || devc->finished ||
+	    (devc->state != CH32_ARMED && devc->state != CH32_STREAMING))
+		return;
+	now = g_get_monotonic_time();
+	if (now - devc->last_status_us < CH32_STATUS_POLL_US)
+		return;
+	devc->last_status_us = now;
+
+	if (!read_overrun(sdi))
+		return;
+	/* transfer callbacks ran during the command: look at the state again */
+	if (devc->state == CH32_ARMED) {
+		/* nothing sent to the session yet; the flag is cleared */
+		sr_dbg("Device overrun while waiting for the trigger.");
+		return;
+	}
+	devc->overrun = TRUE;
+	sr_err("The PC read the data too slowly and the device lost samples "
+		"(after about %" PRIu64 " samples): the capture has gaps. "
+		"Stopping.", devc->sent);
+	devc->stop_req = TRUE;
+}
+
 /* Session source: runs after libusb events were handled, outside of the
  * transfer callbacks. */
 static int receive_data(int fd, int revents, void *cb_data)
@@ -845,6 +906,8 @@ static int receive_data(int fd, int revents, void *cb_data)
 
 	if (!sdi || !(devc = sdi->priv))
 		return TRUE;
+
+	check_overrun(sdi);
 
 	if (devc->stop_req) {
 		hw_stop(sdi);
@@ -1057,6 +1120,8 @@ SR_PRIV int ch32_acquisition_start(const struct sr_dev_inst *sdi)
 	devc->stop_req = FALSE;
 	devc->finished = FALSE;
 	devc->hw_running = FALSE;
+	devc->overrun = FALSE;
+	devc->status_poll = FALSE;
 	devc->sent = 0;
 	devc->carry_len = 0;
 	devc->dec_fill = 0;
@@ -1108,6 +1173,13 @@ SR_PRIV int ch32_acquisition_start(const struct sr_dev_inst *sdi)
 	}
 
 	if (ret == SR_OK) {
+		/* Logic with a firmware that reports overruns: clear a flag
+		 * left by an earlier run, then check during the acquisition. */
+		devc->status_poll = !devc->analog &&
+			devc->sw_ver >= CH32_FW_TRACE_STATUS;
+		(void)read_overrun(sdi);
+		devc->last_status_us = g_get_monotonic_time();
+
 		ret = ch32_cmd(sdi, devc->analog ? CMD_SET_ADC_START : CMD_SET_START,
 			NULL, 0, NULL, 0);
 		if (ret == SR_OK)
