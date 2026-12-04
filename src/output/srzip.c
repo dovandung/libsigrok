@@ -30,6 +30,29 @@
 #define LOG_PREFIX "output/srzip"
 #define CHUNK_SIZE (4 * 1024 * 1024)
 
+/*
+ * libzip cannot add to an archive in place: every zip_close() writes a
+ * complete new copy of the file. Closing the archive once per 4 MiB chunk
+ * therefore copies 4 + 8 + 12 + ... MiB, about 480 GB for a 2 GB capture
+ * (ten minutes on a fast SSD). So logic chunks are kept in memory and
+ * written several at a time: when a quarter of what is already in the
+ * archive is pending, but at least ZIP_FLUSH_MIN and at most ZIP_FLUSH_MAX
+ * bytes. The number of copies then grows with the logarithm of the size.
+ * The chunks in the archive stay CHUNK_SIZE each, so the file format and
+ * its readers are unaffected.
+ */
+#define ZIP_FLUSH_MIN (UINT64_C(64) * 1024 * 1024)
+#if GLIB_SIZEOF_VOID_P >= 8
+#define ZIP_FLUSH_MAX (UINT64_C(512) * 1024 * 1024)
+#else
+#define ZIP_FLUSH_MAX (UINT64_C(128) * 1024 * 1024)
+#endif
+
+struct zip_chunk {
+	uint8_t *data;
+	size_t length;
+};
+
 struct out_context {
 	gboolean zip_created;
 	uint64_t samplerate;
@@ -37,6 +60,10 @@ struct out_context {
 	size_t first_analog_index;
 	size_t analog_ch_count;
 	gint *analog_index_map;
+	GPtrArray *pending;		/* struct zip_chunk, not yet in the archive */
+	uint64_t pending_bytes;
+	uint64_t written_bytes;		/* logic data already in the archive */
+	size_t pending_unitsize;
 	struct logic_buff {
 		size_t zip_unit_size;
 		size_t alloc_size;
@@ -49,6 +76,17 @@ struct out_context {
 		size_t fill_size;
 	} *analog_buff;
 };
+
+static void zip_chunk_free(gpointer data)
+{
+	struct zip_chunk *chunk;
+
+	chunk = data;
+	if (!chunk)
+		return;
+	g_free(chunk->data);
+	g_free(chunk);
+}
 
 static int init(struct sr_output *o, GHashTable *options)
 {
@@ -63,6 +101,7 @@ static int init(struct sr_output *o, GHashTable *options)
 
 	outc = g_malloc0(sizeof(*outc));
 	outc->filename = g_strdup(o->filename);
+	outc->pending = g_ptr_array_new_with_free_func(zip_chunk_free);
 	o->priv = outc;
 
 	return SR_OK;
@@ -251,18 +290,21 @@ static int zip_create(const struct sr_output *o)
 	return SR_OK;
 }
 
+/* Drop the chunks that are waiting to be written. */
+static void zip_pending_clear(struct out_context *outc)
+{
+	g_ptr_array_set_size(outc->pending, 0);
+	outc->pending_bytes = 0;
+}
+
 /**
- * Append a block of logic data to an srzip archive.
+ * Write all pending logic chunks to the srzip archive, in one update.
  *
  * @param[in] o Output module instance.
- * @param[in] buf Logic data samples as byte sequence.
- * @param[in] unitsize Logic data unit size (bytes per sample).
- * @param[in] length Byte sequence length (in bytes, not samples).
  *
  * @returns SR_OK et al error codes.
  */
-static int zip_append(const struct sr_output *o,
-	uint8_t *buf, size_t unitsize, size_t length)
+static int zip_flush_logic(const struct sr_output *o)
 {
 	struct out_context *outc;
 	struct zip *archive;
@@ -278,22 +320,30 @@ static int zip_append(const struct sr_output *o,
 	gsize metalen;
 	char *chunkname;
 	unsigned int next_chunk_num;
-
-	if (!length)
-		return SR_OK;
+	struct zip_chunk *chunk;
+	size_t unitsize;
+	guint idx;
 
 	outc = o->priv;
-	if (!(archive = zip_open(outc->filename, 0, NULL)))
+	if (!outc->pending->len)
+		return SR_OK;
+	unitsize = outc->pending_unitsize;
+
+	if (!(archive = zip_open(outc->filename, 0, NULL))) {
+		zip_pending_clear(outc);
 		return SR_ERR;
+	}
 
 	if (zip_stat(archive, "metadata", 0, &zs) < 0) {
 		sr_err("Failed to open metadata: %s", zip_strerror(archive));
 		zip_discard(archive);
+		zip_pending_clear(outc);
 		return SR_ERR;
 	}
 	kf = sr_sessionfile_read_metadata(archive, &zs);
 	if (!kf) {
 		zip_discard(archive);
+		zip_pending_clear(outc);
 		return SR_ERR_DATA;
 	}
 	/*
@@ -308,6 +358,7 @@ static int zip_append(const struct sr_output *o,
 			g_error_free(error);
 			g_key_file_free(kf);
 			zip_discard(archive);
+			zip_pending_clear(outc);
 			return SR_ERR;
 		}
 		g_clear_error(&error);
@@ -324,6 +375,7 @@ static int zip_append(const struct sr_output *o,
 			zip_source_free(metasrc);
 			zip_discard(archive);
 			g_free(metabuf);
+			zip_pending_clear(outc);
 			return SR_ERR;
 		}
 	}
@@ -346,6 +398,7 @@ static int zip_append(const struct sr_output *o,
 					zip_strerror(archive));
 				zip_discard(archive);
 				g_free(metabuf);
+				zip_pending_clear(outc);
 				return SR_ERR;
 			}
 			next_chunk_num = 2;
@@ -357,29 +410,100 @@ static int zip_append(const struct sr_output *o,
 		}
 	}
 
-	if (length % unitsize != 0) {
-		sr_warn("Chunk size %zu not a multiple of the"
-			" unit size %zu.", length, unitsize);
-	}
-	logicsrc = zip_source_buffer(archive, buf, length, FALSE);
-	chunkname = g_strdup_printf("logic-1-%u", next_chunk_num);
-	i = zip_file_add(archive, chunkname, logicsrc, 0);
-	g_free(chunkname);
-	if (i < 0) {
-		sr_err("Failed to add chunk 'logic-1-%u': %s",
-			next_chunk_num, zip_strerror(archive));
-		zip_source_free(logicsrc);
-		zip_discard(archive);
-		g_free(metabuf);
-		return SR_ERR;
+	/*
+	 * Add every pending chunk. libzip reads the buffers in zip_close(),
+	 * so they are only released after that.
+	 */
+	for (idx = 0; idx < outc->pending->len; idx++) {
+		chunk = g_ptr_array_index(outc->pending, idx);
+		if (chunk->length % unitsize != 0) {
+			sr_warn("Chunk size %zu not a multiple of the"
+				" unit size %zu.", chunk->length, unitsize);
+		}
+		logicsrc = zip_source_buffer(archive, chunk->data,
+			chunk->length, FALSE);
+		chunkname = g_strdup_printf("logic-1-%u", next_chunk_num);
+		i = zip_file_add(archive, chunkname, logicsrc, 0);
+		g_free(chunkname);
+		if (i < 0) {
+			sr_err("Failed to add chunk 'logic-1-%u': %s",
+				next_chunk_num, zip_strerror(archive));
+			zip_source_free(logicsrc);
+			zip_discard(archive);
+			g_free(metabuf);
+			zip_pending_clear(outc);
+			return SR_ERR;
+		}
+		next_chunk_num++;
 	}
 	if (zip_close(archive) < 0) {
 		sr_err("Error saving session file: %s", zip_strerror(archive));
 		zip_discard(archive);
 		g_free(metabuf);
+		zip_pending_clear(outc);
 		return SR_ERR;
 	}
 	g_free(metabuf);
+
+	outc->written_bytes += outc->pending_bytes;
+	zip_pending_clear(outc);
+
+	return SR_OK;
+}
+
+/**
+ * Append a block of logic data to an srzip archive.
+ *
+ * The block is copied and kept as one chunk; the archive itself is only
+ * updated once enough chunks are pending (see ZIP_FLUSH_MIN) or when
+ * zip_flush_logic() is called.
+ *
+ * @param[in] o Output module instance.
+ * @param[in] buf Logic data samples as byte sequence.
+ * @param[in] unitsize Logic data unit size (bytes per sample).
+ * @param[in] length Byte sequence length (in bytes, not samples).
+ *
+ * @returns SR_OK et al error codes.
+ */
+static int zip_append(const struct sr_output *o,
+	uint8_t *buf, size_t unitsize, size_t length)
+{
+	struct out_context *outc;
+	struct zip_chunk *chunk;
+	uint8_t *data;
+	uint64_t limit;
+	int ret;
+
+	if (!length)
+		return SR_OK;
+
+	outc = o->priv;
+
+	data = g_try_malloc(length);
+	if (!data) {
+		/* Out of memory: write what is pending and try once more. */
+		ret = zip_flush_logic(o);
+		if (ret != SR_OK)
+			return ret;
+		data = g_try_malloc(length);
+		if (!data)
+			return SR_ERR_MALLOC;
+	}
+	memcpy(data, buf, length);
+	chunk = g_malloc0(sizeof(*chunk));
+	chunk->data = data;
+	chunk->length = length;
+	g_ptr_array_add(outc->pending, chunk);
+	outc->pending_bytes += length;
+	outc->pending_unitsize = unitsize;
+
+	limit = outc->written_bytes / 4;
+	if (limit < ZIP_FLUSH_MIN)
+		limit = ZIP_FLUSH_MIN;
+	if (limit > ZIP_FLUSH_MAX)
+		limit = ZIP_FLUSH_MAX;
+	if (outc->pending_bytes >= limit)
+		return zip_flush_logic(o);
 
 	return SR_OK;
 }
@@ -488,12 +612,17 @@ static int zip_append_queue(const struct sr_output *o,
 	}
 
 	/* Flush to the ZIP archive if the caller wants us to. */
-	if (flush && buff->fill_size) {
-		ret = zip_append(o, buff->samples, buff->zip_unit_size,
-			buff->fill_size * buff->zip_unit_size);
+	if (flush) {
+		if (buff->fill_size) {
+			ret = zip_append(o, buff->samples, buff->zip_unit_size,
+				buff->fill_size * buff->zip_unit_size);
+			if (ret != SR_OK)
+				return ret;
+			buff->fill_size = 0;
+		}
+		ret = zip_flush_logic(o);
 		if (ret != SR_OK)
 			return ret;
-		buff->fill_size = 0;
 	}
 
 	return SR_OK;
@@ -760,6 +889,14 @@ static int cleanup(struct sr_output *o)
 	size_t idx;
 
 	outc = o->priv;
+
+	/*
+	 * Normally SR_DF_END has written everything. If the output is freed
+	 * without it, still write the chunks that are pending.
+	 */
+	if (outc->zip_created && outc->pending->len)
+		(void)zip_flush_logic(o);
+	g_ptr_array_free(outc->pending, TRUE);
 
 	g_free(outc->analog_index_map);
 	g_free(outc->filename);
