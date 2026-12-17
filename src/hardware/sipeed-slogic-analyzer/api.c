@@ -59,16 +59,19 @@ static unsigned int adapter_channels(const slogic_model *m, int32_t *out)
 	return (unsigned int)m->limit_count;
 }
 
-/* "(10G) Sipeed": the link tag goes first so a truncated device name in a
- * front end still shows it. */
-static void apply_link_name(struct sr_dev_inst *sdi, const char *vendor)
+/* The name every SLogic app shows, "(10G) SLogic32 U3" (slogic_display_name):
+ * the prefix ("(10G)", "(480M)", "(old)") as the vendor so it goes first and
+ * survives a truncated name, the product string as the model. */
+static void apply_link_name(struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc = sdi->priv;
-	const char *tag = slogic_link_tag(devc->link);
+	const char *tag = slogic_name_tag(devc->model, devc->link);
 
 	g_free(sdi->vendor);
-	sdi->vendor = tag ? g_strdup_printf("(%s) %s", tag, vendor)
-			  : g_strdup(vendor);
+	sdi->vendor = tag ? g_strdup_printf("(%s)", tag) : NULL;
+	g_free(sdi->model);
+	sdi->model = g_strdup(devc->model->product ? devc->model->product
+						   : devc->model->name);
 }
 
 /* Channel mode changed: recompute the rate ceiling for it and the link. */
@@ -78,6 +81,17 @@ static void apply_channel_mode(struct dev_context *devc, int32_t nch)
 	devc->limit_samplerate = slogic_link_max_rate(devc->model, nch, devc->link);
 	if (devc->cur_samplerate > devc->limit_samplerate)
 		devc->cur_samplerate = devc->limit_samplerate;
+}
+
+/* Whether `usb` is one of the devices in `list` (same bus and address). */
+static gboolean usb_in(GSList *list, const struct sr_usb_dev_inst *usb)
+{
+	for (; list; list = list->next) {
+		const struct sr_usb_dev_inst *w = list->data;
+		if (w->bus == usb->bus && w->address == usb->address)
+			return TRUE;
+	}
+	return FALSE;
 }
 
 static GSList *scan(struct sr_dev_driver *di, GSList *options)
@@ -92,24 +106,36 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 	size_t mi, nmodels;
 	struct sr_config *option;
 	struct libusb_device_descriptor des;
-	GSList *devices, *l, *conn_devices;
+	GSList *devices, *l, *conn_devices, *wanted;
+	const char *conn_opt;
 	char *conn;
-	char cbuf[128], vendor[64];
+	char cbuf[128];
 	struct sr_channel *ch;
 	int32_t i;
 	gchar *channel_name;
 
 	devices = NULL;
 	drvc = di->context;
+	conn_opt = NULL;
 
 	for (l = options; l; l = l->next) {
 		option = l->data;
 		switch (option->key) {
 		case SR_CONF_CONN:
-			sr_err("conn= is not supported for this driver.");
-			return NULL;
+			conn_opt = g_variant_get_string(option->data, NULL);
+			break;
 		default:
 			sr_warn("Unhandled option key: %u", option->key);
+		}
+	}
+
+	/* conn=VID.PID or conn=BUS.ADDRESS picks among several analyzers. */
+	wanted = NULL;
+	if (conn_opt) {
+		wanted = sr_usb_find(drvc->sr_ctx->libusb_ctx, conn_opt);
+		if (!wanted) {
+			sr_err("No USB device matches conn=%s.", conn_opt);
+			return std_scan_complete(di, NULL);
 		}
 	}
 
@@ -121,18 +147,23 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 		g_free(conn);
 		for (l = conn_devices; l; l = l->next) {
 			usb = l->data;
-			ret = sr_usb_open(drvc->sr_ctx->libusb_ctx, usb);
-			if (SR_OK != ret)
+			if (wanted && !usb_in(wanted, usb)) {
+				sr_usb_dev_inst_free(usb);
 				continue;
+			}
+			ret = sr_usb_open(drvc->sr_ctx->libusb_ctx, usb);
+			if (SR_OK != ret) {
+				/* Otherwise the user only sees "No devices found". */
+				sr_warn("%s at USB %d.%d cannot be opened: it is in use "
+					"by another program (close other SLogic or test "
+					"tools) or not accessible (Linux: udev rule).",
+					model->name, usb->bus, usb->address);
+				sr_usb_dev_inst_free(usb);
+				continue;
+			}
 			libusb_get_device_descriptor(libusb_get_device(usb->devhdl), &des);
 
-			libusb_get_string_descriptor_ascii(usb->devhdl,
-				des.iManufacturer, (unsigned char *)cbuf, sizeof(cbuf));
 			sdi = sr_dev_inst_user_new(NULL, NULL, NULL);
-			g_strlcpy(vendor, cbuf, sizeof(vendor));
-			libusb_get_string_descriptor_ascii(usb->devhdl,
-				des.iProduct, (unsigned char *)cbuf, sizeof(cbuf));
-			sdi->model = g_strdup(cbuf);
 			libusb_get_string_descriptor_ascii(usb->devhdl,
 				des.iSerialNumber, (unsigned char *)cbuf, sizeof(cbuf));
 			sdi->serial_num = g_strdup(cbuf);
@@ -147,7 +178,7 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 			sdi->priv = devc;
 			devc->model = model;
 			devc->link = slogic_usb_link(libusb_get_device(usb->devhdl));
-			apply_link_name(sdi, vendor);
+			apply_link_name(sdi);
 			devc->limit_samplechannel =
 				model->limits[model->limit_count - 1].channels;
 			devc->cur_samplerate = UINT64_MAX;
@@ -170,7 +201,9 @@ static GSList *scan(struct sr_dev_driver *di, GSList *options)
 			sr_usb_close(usb);
 			devices = g_slist_append(devices, sdi);
 		}
+		g_slist_free(conn_devices);
 	}
+	g_slist_free_full(wanted, (GDestroyNotify)sr_usb_dev_inst_free);
 
 	return std_scan_complete(di, devices);
 }
@@ -203,12 +236,7 @@ static int dev_open(struct sr_dev_inst *sdi)
 	/* The link may differ from scan time after a replug. */
 	devc->link = slogic_dev_link(devc->sdev);
 	apply_channel_mode(devc, devc->cur_samplechannel);
-	if (sdi->vendor) {
-		const char *v = strchr(sdi->vendor, ')');
-		gchar *base = g_strdup(v && sdi->vendor[0] == '(' ? v + 2 : sdi->vendor);
-		apply_link_name(sdi, base);
-		g_free(base);
-	}
+	apply_link_name(sdi);
 	devc->voltage_threshold[0] = devc->voltage_threshold[1] = 1.7000000000000004;
 
 	return std_dummy_dev_open(sdi);
