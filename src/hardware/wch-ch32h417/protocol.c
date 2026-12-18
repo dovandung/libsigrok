@@ -90,6 +90,26 @@ SR_PRIV int ch32_get_version(const struct sr_dev_inst *sdi)
 	return SR_OK;
 }
 
+/* WeAct Logic Analyzer V2 (serial number "b5..."): it has its own rate table */
+SR_PRIV void ch32_detect_board(const struct sr_dev_inst *sdi)
+{
+	struct dev_context *devc = sdi->priv;
+	struct sr_usb_dev_inst *usb = sdi->conn;
+	struct libusb_device_descriptor des;
+	unsigned char serial[64];
+
+	devc->weact = FALSE;
+	serial[0] = 0;
+	if (libusb_get_device_descriptor(libusb_get_device(usb->devhdl), &des) == 0 &&
+	    des.iSerialNumber &&
+	    libusb_get_string_descriptor_ascii(usb->devhdl, des.iSerialNumber,
+			serial, sizeof(serial)) > 0 &&
+	    g_ascii_strncasecmp((const char *)serial, "b5", 2) == 0)
+		devc->weact = TRUE;
+	sr_info("Serial number \"%s\", rate table: %s.", serial,
+		devc->weact ? "WeAct Logic Analyzer V2" : "CH32H417");
+}
+
 /*
  * Comparator threshold DAC: measured inverse table (non-linear, inverted:
  * DAC 0 is about 3.44 V, DAC 1023 about 0.43 V).
@@ -129,11 +149,13 @@ SR_PRIV int ch32_apply_vth(const struct sr_dev_inst *sdi)
  * they are only used when the firmware reports version 3 or later, the
  * link is USB3 and only channels D0-D7 are enabled.
  */
-static const struct {
+struct ch32_rate {
 	uint8_t sys;
 	uint64_t rate;
 	gboolean fast8;
-} hw_rates[] = {
+};
+
+static const struct ch32_rate hw_rates[] = {
 	{ 0x18, SR_MHZ(300), TRUE },
 	{ 0x19, SR_MHZ(275), TRUE },
 	{ 0x1a, SR_MHZ(250), TRUE },
@@ -163,6 +185,54 @@ static const struct {
 	{ 0x16, SR_MHZ(8), FALSE },
 	{ 0x17, SR_KHZ(6250), FALSE },	/* hardware minimum */
 };
+
+/*
+ * WeAct Studio Logic Analyzer V2: the same commands, but its firmware has its
+ * own table from index 0x12 down (WeAct's driver: 30 / 20 / 16 / 12 / 8 / 6 /
+ * 4 MS/s, 25 entries, and no rates above 200 MS/s: 0x18 is 4 MS/s there).
+ * With the table above, 25 MS/s was really 30 and 10 MS/s really 12 on that
+ * board, with nothing to show it. The board is told apart by its serial
+ * number, which begins with "b5".
+ */
+static const struct ch32_rate weact_rates[] = {
+	{ 0x00, SR_MHZ(200), FALSE },
+	{ 0x01, SR_KHZ(187500), FALSE },
+	{ 0x02, SR_MHZ(175), FALSE },
+	{ 0x03, SR_KHZ(162500), FALSE },
+	{ 0x04, SR_KHZ(156250), FALSE },
+	{ 0x05, SR_MHZ(150), FALSE },
+	{ 0x06, SR_KHZ(137500), FALSE },
+	{ 0x07, SR_MHZ(125), FALSE },
+	{ 0x08, SR_KHZ(112500), FALSE },
+	{ 0x09, SR_MHZ(100), FALSE },
+	{ 0x0a, SR_KHZ(93750), FALSE },
+	{ 0x0b, SR_KHZ(87500), FALSE },
+	{ 0x0c, SR_KHZ(81250), FALSE },
+	{ 0x0d, SR_KHZ(78125), FALSE },
+	{ 0x0e, SR_MHZ(75), FALSE },
+	{ 0x0f, SR_KHZ(68750), FALSE },
+	{ 0x10, SR_MHZ(50), FALSE },
+	{ 0x11, SR_MHZ(40), FALSE },
+	{ 0x12, SR_MHZ(30), FALSE },
+	{ 0x13, SR_MHZ(20), FALSE },
+	{ 0x14, SR_MHZ(16), FALSE },
+	{ 0x15, SR_MHZ(12), FALSE },
+	{ 0x16, SR_MHZ(8), FALSE },
+	{ 0x17, SR_MHZ(6), FALSE },
+	{ 0x18, SR_MHZ(4), FALSE },
+};
+
+/* the rate table of this device's firmware */
+static const struct ch32_rate *rate_table(const struct dev_context *devc,
+		size_t *count)
+{
+	if (devc->weact) {
+		*count = ARRAY_SIZE(weact_rates);
+		return weact_rates;
+	}
+	*count = ARRAY_SIZE(hw_rates);
+	return hw_rates;
+}
 
 /* rates below the hardware minimum (USB3) or the fixed USB2 clock, made by
  * decimation on the PC */
@@ -198,7 +268,8 @@ static size_t rate_add(uint64_t *out, size_t n, size_t max, uint64_t r)
 /* the device has the 8 channel rates above 200 MS/s (USB3, firmware >= 3) */
 SR_PRIV gboolean ch32_has_fast8(const struct dev_context *devc)
 {
-	return devc->usb3 && devc->sw_ver >= CH32_FW_FAST8_VERSION;
+	return devc->usb3 && !devc->weact &&
+		devc->sw_ver >= CH32_FW_FAST8_VERSION;
 }
 
 /*
@@ -211,12 +282,13 @@ SR_PRIV gboolean ch32_has_fast8(const struct dev_context *devc)
 SR_PRIV size_t ch32_samplerate_list(const struct dev_context *devc,
 		uint64_t *out, size_t max)
 {
-	size_t i, n = 0;
+	size_t i, n = 0, n_rates;
+	const struct ch32_rate *rates = rate_table(devc, &n_rates);
 
 	if (devc->usb3) {
-		for (i = 0; i < ARRAY_SIZE(hw_rates); i++)
-			if (!hw_rates[i].fast8 || ch32_has_fast8(devc))
-				n = rate_add(out, n, max, hw_rates[i].rate);
+		for (i = 0; i < n_rates; i++)
+			if (!rates[i].fast8 || ch32_has_fast8(devc))
+				n = rate_add(out, n, max, rates[i].rate);
 	} else {
 		/* 40 MS/s only with channels 0..7 enabled */
 		n = rate_add(out, n, max, CH32_USB2_RATE_8BIT);
@@ -237,6 +309,8 @@ SR_PRIV int ch32_map_samplerate(struct dev_context *devc, uint64_t rate,
 		unsigned int logic_bit)
 {
 	gboolean fast8;
+	size_t n_rates;
+	const struct ch32_rate *rates = rate_table(devc, &n_rates);
 	int i;
 
 	if (!rate)
@@ -247,31 +321,36 @@ SR_PRIV int ch32_map_samplerate(struct dev_context *devc, uint64_t rate,
 				: CH32_USB2_RATE_16BIT;
 		if (rate > base || base % rate)
 			return SR_ERR_SAMPLERATE;
-		devc->logic_sys = 0x17;
+		/*
+		 * Our firmware ignores the index on USB2. WeAct's takes it as an
+		 * index into a USB2 table whose entry 0 is this same top rate, as
+		 * its own driver uses it. Not tested on a USB2 port.
+		 */
+		devc->logic_sys = devc->weact ? 0x00 : 0x17;
 		devc->hw_rate = base;
 		devc->decim = (unsigned int)(base / rate);
 		return SR_OK;
 	}
 
 	fast8 = logic_bit == 8 && ch32_has_fast8(devc);
-	for (i = 0; i < (int)ARRAY_SIZE(hw_rates); i++) {
-		if (hw_rates[i].fast8 && !fast8)
+	for (i = 0; i < (int)n_rates; i++) {
+		if (rates[i].fast8 && !fast8)
 			continue;
-		if (hw_rates[i].rate == rate) {
-			devc->logic_sys = hw_rates[i].sys;
+		if (rates[i].rate == rate) {
+			devc->logic_sys = rates[i].sys;
 			devc->hw_rate = rate;
 			devc->decim = 1;
 			return SR_OK;
 		}
 	}
 	/* table is descending: search from the lowest rate up */
-	for (i = ARRAY_SIZE(hw_rates) - 1; i >= 0; i--) {
-		if (hw_rates[i].fast8 && !fast8)
+	for (i = (int)n_rates - 1; i >= 0; i--) {
+		if (rates[i].fast8 && !fast8)
 			continue;
-		if (hw_rates[i].rate > rate && hw_rates[i].rate % rate == 0) {
-			devc->logic_sys = hw_rates[i].sys;
-			devc->hw_rate = hw_rates[i].rate;
-			devc->decim = (unsigned int)(hw_rates[i].rate / rate);
+		if (rates[i].rate > rate && rates[i].rate % rate == 0) {
+			devc->logic_sys = rates[i].sys;
+			devc->hw_rate = rates[i].rate;
+			devc->decim = (unsigned int)(rates[i].rate / rate);
 			return SR_OK;
 		}
 	}

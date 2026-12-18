@@ -122,6 +122,7 @@ enum ch32_acq_state {
 struct dev_context {
 	/* device */
 	gboolean usb3;		/* firmware runs at super speed */
+	gboolean weact;		/* WeAct Logic Analyzer V2: its own rate table */
 	uint8_t sw_ver, hw_ver;
 	/* largest WinUSB RAW_IO read on the data endpoints, 0 = unknown or
 	 * no RAW_IO (libusb >= 1.0.30 on Windows only) */
@@ -181,6 +182,7 @@ struct dev_context {
 SR_PRIV int ch32_cmd(const struct sr_dev_inst *sdi, uint8_t cmd,
 		const uint8_t *payload, uint8_t plen, uint8_t *rsp, int rsp_size);
 SR_PRIV int ch32_get_version(const struct sr_dev_inst *sdi);
+SR_PRIV void ch32_detect_board(const struct sr_dev_inst *sdi);
 SR_PRIV int ch32_apply_vth(const struct sr_dev_inst *sdi);
 SR_PRIV uint16_t ch32_vth_to_dac(double v);
 

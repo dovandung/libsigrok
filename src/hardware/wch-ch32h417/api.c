@@ -178,6 +178,7 @@ static int dev_open(struct sr_dev_inst *sdi)
 	if (!sdi->version)
 		sdi->version = g_strdup_printf("sw %u hw %u", devc->sw_ver, devc->hw_ver);
 	sr_info("Firmware version: software %u, hardware %u.", devc->sw_ver, devc->hw_ver);
+	ch32_detect_board(sdi);
 
 	/* in case an earlier program left a capture running */
 	ch32_cmd(sdi, CMD_SET_STOP, NULL, 0, NULL, 0);
