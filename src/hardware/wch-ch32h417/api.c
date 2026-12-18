@@ -276,10 +276,17 @@ static int config_set(uint32_t key, GVariant *data,
 	case SR_CONF_VOLTAGE_THRESHOLD:
 		g_variant_get(data, "(dd)", &low, &high);
 		devc->vth = (low + high) / 2.0;
-		if (devc->vth < CH32_VTH_MIN)
-			devc->vth = CH32_VTH_MIN;
-		if (devc->vth > CH32_VTH_MAX)
-			devc->vth = CH32_VTH_MAX;
+		if (devc->weact) {
+			if (devc->vth < CH32_WEACT_VTH_MIN)
+				devc->vth = CH32_WEACT_VTH_MIN;
+			if (devc->vth > CH32_WEACT_VTH_MAX)
+				devc->vth = CH32_WEACT_VTH_MAX;
+		} else {
+			if (devc->vth < CH32_VTH_MIN)
+				devc->vth = CH32_VTH_MIN;
+			if (devc->vth > CH32_VTH_MAX)
+				devc->vth = CH32_VTH_MAX;
+		}
 		if (sdi->status == SR_ST_ACTIVE)
 			return ch32_apply_vth(sdi);
 		break;
@@ -311,8 +318,13 @@ static int config_list(uint32_t key, GVariant **data,
 		*data = std_gvar_array_i32(ARRAY_AND_SIZE(trigger_matches));
 		break;
 	case SR_CONF_VOLTAGE_THRESHOLD:
-		*data = std_gvar_min_max_step_thresholds(CH32_VTH_MIN, CH32_VTH_MAX,
-			CH32_VTH_STEP);
+		if (sdi && sdi->priv &&
+		    ((struct dev_context *)sdi->priv)->weact)
+			*data = std_gvar_min_max_step_thresholds(CH32_WEACT_VTH_MIN,
+				CH32_WEACT_VTH_MAX, CH32_VTH_STEP);
+		else
+			*data = std_gvar_min_max_step_thresholds(CH32_VTH_MIN,
+				CH32_VTH_MAX, CH32_VTH_STEP);
 		break;
 	default:
 		return SR_ERR_NA;

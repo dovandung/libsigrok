@@ -131,10 +131,40 @@ SR_PRIV uint16_t ch32_vth_to_dac(double v)
 SR_PRIV int ch32_apply_vth(const struct sr_dev_inst *sdi)
 {
 	struct dev_context *devc = sdi->priv;
-	uint16_t dac = ch32_vth_to_dac(devc->vth);
-	uint8_t p[2] = { dac >> 8, dac & 0xff };
+	uint16_t dac;
+	uint8_t p[2];
 
-	sr_dbg("Threshold %.2f V -> DAC %u.", devc->vth, dac);
+	if (devc->weact) {
+		/*
+		 * WeAct Logic Analyzer V2: the command takes the supply of the
+		 * input pins in 0.1 V (10..33) with bit 15 set, not a DAC number.
+		 * The setting is the threshold at the pins, 0.60 V (supply 1.0 V)
+		 * to 1.50 V (supply 3.3 V), on the straight line between those
+		 * two points that WeAct measured (their driver, api.c).
+		 */
+		double supply;
+		int code;
+
+		if (devc->vth < CH32_WEACT_VTH_MIN)
+			devc->vth = CH32_WEACT_VTH_MIN;
+		if (devc->vth > CH32_WEACT_VTH_MAX)
+			devc->vth = CH32_WEACT_VTH_MAX;
+		supply = 1.0 + (devc->vth - CH32_WEACT_VTH_MIN) * (3.3 - 1.0) /
+			(CH32_WEACT_VTH_MAX - CH32_WEACT_VTH_MIN);
+		code = (int)(supply * 10.0 + 0.5);
+		if (code < 10)
+			code = 10;
+		if (code > 33)
+			code = 33;
+		dac = 0x8000 | code;
+		sr_dbg("Threshold %.2f V -> pin supply %.1f V (WeAct, 0x%04x).",
+			devc->vth, code / 10.0, dac);
+	} else {
+		dac = ch32_vth_to_dac(devc->vth);
+		sr_dbg("Threshold %.2f V -> DAC %u.", devc->vth, dac);
+	}
+	p[0] = dac >> 8;
+	p[1] = dac & 0xff;
 	return ch32_cmd(sdi, CMD_SET_LOGIC_LEVEL, p, 2, NULL, 0);
 }
 

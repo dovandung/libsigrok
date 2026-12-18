@@ -104,6 +104,9 @@
 #define CH32_VTH_MAX		3.40
 #define CH32_VTH_STEP		0.05
 #define CH32_VTH_DEFAULT	1.65
+/* WeAct Logic Analyzer V2: threshold at the pins, see ch32_apply_vth() */
+#define CH32_WEACT_VTH_MIN	0.60
+#define CH32_WEACT_VTH_MAX	1.50
 
 #define CH32_CMD_TIMEOUT_MS	1000
 #define CH32_NUM_TRANSFERS	16
